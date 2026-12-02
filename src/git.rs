@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use git2::{Cred, FetchOptions, PushOptions, RemoteCallbacks, Repository, Signature};
 use std::cell::Cell;
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 /// Open the git repository at the given path
 pub fn open_repo(path: &Path) -> Result<Repository> {
@@ -11,7 +13,7 @@ pub fn open_repo(path: &Path) -> Result<Repository> {
 /// Clone a remote repository
 pub fn clone_repo(url: &str, path: &Path) -> Result<Repository> {
     let mut fetch_opts = FetchOptions::new();
-    fetch_opts.remote_callbacks(auth_callbacks());
+    fetch_opts.remote_callbacks(auth_callbacks(None));
 
     let mut builder = git2::build::RepoBuilder::new();
     builder.fetch_options(fetch_opts);
@@ -59,7 +61,7 @@ pub fn push(repo: &Repository, remote_name: &str) -> Result<()> {
     let refspec = format!("refs/heads/{}:refs/heads/{}", branch, branch);
 
     let mut push_opts = PushOptions::new();
-    push_opts.remote_callbacks(auth_callbacks());
+    push_opts.remote_callbacks(auth_callbacks(repo.workdir()));
 
     remote
         .push(&[&refspec], Some(&mut push_opts))
@@ -73,7 +75,7 @@ pub fn fetch_and_check(repo: &Repository, remote_name: &str) -> Result<RemoteSta
     let mut remote = repo.find_remote(remote_name)?;
 
     let mut fetch_opts = FetchOptions::new();
-    fetch_opts.remote_callbacks(auth_callbacks());
+    fetch_opts.remote_callbacks(auth_callbacks(repo.workdir()));
 
     remote.fetch(&[] as &[&str], Some(&mut fetch_opts), None)?;
 
@@ -115,7 +117,7 @@ pub fn pull(repo: &Repository, remote_name: &str) -> Result<()> {
     let mut remote = repo.find_remote(remote_name)?;
 
     let mut fetch_opts = FetchOptions::new();
-    fetch_opts.remote_callbacks(auth_callbacks());
+    fetch_opts.remote_callbacks(auth_callbacks(repo.workdir()));
 
     remote.fetch(&[] as &[&str], Some(&mut fetch_opts), None)?;
 
@@ -263,27 +265,32 @@ fn get_signature(repo: &Repository) -> Result<Signature<'static>> {
     }
 }
 
-fn auth_callbacks<'a>() -> RemoteCallbacks<'a> {
+fn auth_callbacks<'a>(directory: Option<&Path>) -> RemoteCallbacks<'a> {
     let mut callbacks = RemoteCallbacks::new();
     let attempts = Cell::new(0usize);
+    let directory = directory.map(Path::to_path_buf);
     callbacks.credentials(move |url, username, allowed| {
         let n = attempts.get();
         if n >= 3 {
+            if url.starts_with("https://") {
+                return Err(git2::Error::from_str("HTTPS authentication was rejected by the remote"));
+            }
             return Err(git2::Error::from_str(
                 "SSH authentication failed. Ensure your SSH key is loaded: ssh-add ~/.ssh/id_ed25519",
             ));
         }
         attempts.set(n + 1);
-        credential_callback(url, username, allowed, n)
+        credential_callback(url, username, allowed, n, directory.as_deref())
     });
     callbacks
 }
 
 fn credential_callback(
-    _url: &str,
+    url: &str,
     username_from_url: Option<&str>,
     allowed_types: git2::CredentialType,
     attempt: usize,
+    directory: Option<&Path>,
 ) -> Result<Cred, git2::Error> {
     if allowed_types.contains(git2::CredentialType::SSH_KEY) {
         let user = username_from_url.unwrap_or("git");
@@ -306,14 +313,66 @@ fn credential_callback(
         }
     }
     if allowed_types.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
-        // Try git credential helper via environment
         if let (Ok(user), Ok(pass)) = (std::env::var("GIT_USERNAME"), std::env::var("GIT_PASSWORD"))
         {
             return Cred::userpass_plaintext(&user, &pass);
+        }
+        if attempt == 0 && url.starts_with("https://") {
+            return https_credential(url, username_from_url, directory);
         }
     }
     if allowed_types.contains(git2::CredentialType::DEFAULT) {
         return Cred::default();
     }
     Err(git2::Error::from_str("no authentication available"))
+}
+
+fn https_credential(
+    url: &str,
+    username: Option<&str>,
+    directory: Option<&Path>,
+) -> Result<Cred, git2::Error> {
+    let unavailable = || git2::Error::from_str("no HTTPS credential available from Git");
+    if url.contains(['\r', '\n']) || username.is_some_and(|value| value.contains(['\r', '\n'])) {
+        return Err(unavailable());
+    }
+
+    let mut command = Command::new("git");
+    command
+        .args(["credential", "fill"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
+    let mut child = command.spawn().map_err(|_| unavailable())?;
+    let mut input = child.stdin.take().ok_or_else(unavailable)?;
+    let submitted = (|| {
+        writeln!(input, "url={url}")?;
+        if let Some(username) = username {
+            writeln!(input, "username={username}")?;
+        }
+        writeln!(input)
+    })();
+    drop(input);
+    let output = child.wait_with_output().map_err(|_| unavailable())?;
+    if submitted.is_err() || !output.status.success() {
+        return Err(unavailable());
+    }
+    let response = std::str::from_utf8(&output.stdout).map_err(|_| unavailable())?;
+    let user = response
+        .lines()
+        .find_map(|line| line.strip_prefix("username="));
+    let password = response
+        .lines()
+        .find_map(|line| line.strip_prefix("password="));
+    match (user, password) {
+        (Some(user), Some(password)) if !user.is_empty() && !password.is_empty() => {
+            Cred::userpass_plaintext(user, password)
+        }
+        _ => Err(unavailable()),
+    }
 }
