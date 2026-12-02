@@ -37,10 +37,10 @@ Clone an existing dotfiles repo or create a new one:
 ```sh
 dots init                                        # Create ~/dotfiles from scratch
 dots init git@github.com:you/dotfiles.git        # Clone existing repo (SSH — recommended)
-dots init https://github.com/you/dotfiles.git   # Clone existing repo (HTTPS — requires GIT_USERNAME/GIT_PASSWORD)
+dots init https://github.com/you/dotfiles.git   # Clone using the configured Git credential helper
 ```
 
-> **SSH vs HTTPS:** SSH is recommended. HTTPS clones require `GIT_USERNAME` and `GIT_PASSWORD` env vars (use a GitHub Personal Access Token as the password). SSH uses your local key (`~/.ssh/id_ed25519` or `~/.ssh/id_rsa`) or SSH agent automatically.
+> SSH uses your local key (`~/.ssh/id_ed25519` or `~/.ssh/id_rsa`) or SSH agent. For HTTPS, configure a Git credential helper and sign in before running Dots. Dots asks Git non-interactively for the credential for that URL. `GIT_USERNAME` and `GIT_PASSWORD` still take precedence when both are set.
 
 ### Track files
 
